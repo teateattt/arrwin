@@ -5,10 +5,10 @@ echo ========================================
 echo.
 
 echo [1/5] Checking PyInstaller...
-python -c "import PyInstaller" 2>nul
+python -c "import PyInstaller; raise SystemExit(PyInstaller.__version__ != '6.17.0')" 2>nul
 if errorlevel 1 (
-    echo Installing PyInstaller...
-    pip install pyinstaller
+    echo Installing PyInstaller 6.17.0...
+    pip install pyinstaller==6.17.0
     if errorlevel 1 (
         echo Failed to install PyInstaller!
         pause
@@ -27,6 +27,17 @@ if errorlevel 1 (
     )
 )
 
+python -c "import sv_ttk, pywinstyles, darkdetect" 2>nul
+if errorlevel 1 (
+    echo Installing UI theme dependencies...
+    pip install "sv-ttk==2.6.0" "pywinstyles==1.8" "darkdetect>=0.8,<1.0"
+    if errorlevel 1 (
+        echo Failed to install UI theme dependencies!
+        pause
+        exit /b 1
+    )
+)
+
 echo [3/5] Cleaning old files...
 if exist "build" rmdir /s /q "build"
 if exist "dist\arrange_windows_gui.exe" del /f "dist\arrange_windows_gui.exe"
@@ -40,7 +51,8 @@ pyinstaller --onefile ^
     --name arrange_windows_gui ^
     --icon "assets\arrwin.ico" ^
     --clean ^
-    --add-data "assets;assets" ^
+    --add-data "assets\arrwin-icon.png;assets" ^
+    --add-data "assets\arrwin.ico;assets" ^
     --hidden-import=pyvda ^
     --hidden-import=comtypes ^
     --hidden-import=pythoncom ^
@@ -54,8 +66,8 @@ pyinstaller --onefile ^
     --hidden-import=PIL.ImageTk ^
     --hidden-import=pystray ^
     --collect-all pyvda ^
-    --collect-all comtypes ^
     --collect-all pystray ^
+    --collect-all sv_ttk ^
     arrange_windows_gui.py
 
 if errorlevel 1 (

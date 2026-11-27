@@ -1,5 +1,4 @@
 import win32gui
-import win32con
 
 # 判断窗口是否是普通可见窗口
 def is_normal_window(hwnd):
@@ -54,6 +53,11 @@ def arrange_windows():
         x += 35
         y -= 35
 
-# 直接执行功能
-arrange_windows()
-print("窗口排列完成，程序退出")
+
+def main():
+    arrange_windows()
+    print("窗口排列完成，程序退出")
+
+
+if __name__ == "__main__":
+    main()

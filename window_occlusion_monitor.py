@@ -59,6 +59,11 @@ _user32.SetThreadDpiAwarenessContext.argtypes = [ctypes.c_void_p]
 _user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
 _user32.IsZoomed.argtypes = [wintypes.HWND]
 _user32.IsZoomed.restype = wintypes.BOOL
+try:
+    _user32.IsWindowArranged.argtypes = [wintypes.HWND]
+    _user32.IsWindowArranged.restype = wintypes.BOOL
+except AttributeError:
+    pass
 _user32.SetWindowPos.argtypes = [
     wintypes.HWND,
     wintypes.HWND,
@@ -120,6 +125,7 @@ class MonitorWindow:
     root_owner: int = 0
     maximized: bool = False
     fullscreen: bool = False
+    arranged: bool = False
     monitor_id: str = ""
 
 
@@ -276,7 +282,11 @@ def find_suspending_windows(windows, foreground_hwnd=None):
             and foreground_hwnd is not None
             and window.hwnd == foreground_hwnd
         )
-        if not (window.maximized or foreground_fullscreen):
+        if not (
+            window.maximized
+            or foreground_fullscreen
+            or window.arranged
+        ):
             continue
         suspending.setdefault(window.monitor_id, window)
     return suspending
@@ -385,6 +395,13 @@ def is_eligible_monitor_window(ex_style, owner, window_class):
     )
 
 
+def _is_window_arranged(hwnd):
+    try:
+        return bool(_user32.IsWindowArranged(hwnd))
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
 def same_window_group(target, blocker):
     """Return whether two windows belong to the same application group."""
     same_process = (
@@ -448,6 +465,7 @@ def _enumerate_monitor_windows(exclude_current_process=True):
                 root_owner=root_owner,
                 maximized=maximized,
                 fullscreen=fullscreen,
+                arranged=_is_window_arranged(hwnd),
                 monitor_id=monitor_id,
             )
         except Exception:
@@ -573,6 +591,24 @@ def _activate_window(hwnd):
             )
 
 
+def _clear_topmost(hwnd, flags):
+    """Try to clear a temporary topmost transition twice."""
+    for _ in range(2):
+        _user32.SetWindowPos(
+            hwnd,
+            win32con.HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            flags,
+        )
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if not ex_style & win32con.WS_EX_TOPMOST:
+            return True
+    return False
+
+
 def raise_regular_window(hwnd, nudge_overlap=False, activate=False):
     """Raise a regular window, optionally activating it."""
     left, top, right, bottom = win32gui.GetWindowRect(hwnd)
@@ -637,32 +673,25 @@ def raise_regular_window(hwnd, nudge_overlap=False, activate=False):
     if not topmost_raised:
         return False
 
-    topmost_cleared = bool(
-        _user32.SetWindowPos(
-            hwnd,
-            win32con.HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            fixed_flags,
-        )
-    )
-    if not topmost_cleared:
-        _user32.SetWindowPos(
-            hwnd,
-            win32con.HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            fixed_flags,
-        )
-        return False
+    topmost_cleared = False
+    try:
+        topmost_cleared = _clear_topmost(hwnd, fixed_flags)
+    finally:
+        if not topmost_cleared:
+            # Make one final attempt before surfacing the failure.
+            _user32.SetWindowPos(
+                hwnd,
+                win32con.HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                fixed_flags,
+            )
 
     ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
     if ex_style & win32con.WS_EX_TOPMOST:
-        return False
+        raise RuntimeError("临时置顶窗口后无法恢复普通窗口层级")
 
     raised = not _has_regular_window_above(
         hwnd,
@@ -744,7 +773,10 @@ class WindowOcclusionMonitor:
         thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout)
+        if thread and thread.is_alive():
+            return False
         self._thread = None
+        return True
 
     def scan_once(self, now=None):
         now = self._clock() if now is None else now
@@ -871,7 +903,10 @@ class WindowOcclusionMonitor:
             window = suspending_windows[monitor_id]
             self._emit(
                 "paused",
-                "检测到最大化或全屏窗口，已暂停显示器 {0} 上的自动提升".format(
+                (
+                    "检测到最大化、全屏或贴靠布局窗口，"
+                    "已暂停显示器 {0} 上的自动提升"
+                ).format(
                     format_monitor_name(monitor_id)
                 ),
                 window.hwnd,
@@ -881,7 +916,10 @@ class WindowOcclusionMonitor:
         for monitor_id in sorted(previous_ids - current_ids):
             self._emit(
                 "resumed",
-                "显示器 {0} 已无最大化或全屏窗口，恢复自动提升".format(
+                (
+                    "显示器 {0} 已无最大化、全屏或贴靠布局窗口，"
+                    "恢复自动提升"
+                ).format(
                     format_monitor_name(monitor_id)
                 ),
             )

@@ -1,2 +1,8 @@
 /build
+/dist/
+*.spec
+__pycache__/
+*.py[cod]
+arrwin.log*
 /.agy-work/
+/tests
