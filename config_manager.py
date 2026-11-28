@@ -10,6 +10,7 @@ DEFAULT_CONFIG = {
     "window_width": 820,
     "window_height": 680,
     "window_offset": 35,
+    "window_opacity": 100,
     "auto_raise_enabled": False,
     "auto_raise_nudge_overlap": False,
     "auto_raise_exclude_self": True,
@@ -17,6 +18,7 @@ DEFAULT_CONFIG = {
     "ctrl_move_required": True,
     "ctrl_move_raise_activate": False,
     "ctrl_move_raise_exclude_self": True,
+    "experimental_client_mica": True,
 }
 
 
@@ -127,6 +129,17 @@ class ConfigManager:
         self.config["window_offset"] = int(offset)
         self.save_config()
 
+    def get_window_opacity(self):
+        opacity = int(self.config.get(
+            "window_opacity",
+            DEFAULT_CONFIG["window_opacity"],
+        ))
+        return max(85, min(100, opacity))
+
+    def set_window_opacity(self, opacity):
+        self.config["window_opacity"] = max(85, min(100, int(opacity)))
+        self.save_config()
+
     def get_auto_raise_enabled(self):
         return self._get_bool("auto_raise_enabled")
 
@@ -168,3 +181,9 @@ class ConfigManager:
 
     def set_ctrl_move_raise_exclude_self(self, enabled):
         self._set_bool("ctrl_move_raise_exclude_self", enabled)
+
+    def get_experimental_client_mica(self):
+        return self._get_bool("experimental_client_mica")
+
+    def set_experimental_client_mica(self, enabled):
+        self._set_bool("experimental_client_mica", enabled)
