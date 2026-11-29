@@ -1,10 +1,16 @@
 import unittest
+from unittest.mock import patch
 
+import ui_theme
 from ui_theme import (
     SystemThemeFollower,
+    apply_native_window_style,
     hex_to_rgb,
+    is_client_mica_applied,
     normalize_theme_preference,
+    opacity_to_alpha_byte,
     resolve_theme_mode,
+    set_client_mica_applied,
 )
 
 
@@ -47,6 +53,41 @@ class ThemePreferenceTests(unittest.TestCase):
     def test_hex_color_conversion(self):
         self.assertEqual(hex_to_rgb("#1c2d3e"), (28, 45, 62))
         self.assertEqual(hex_to_rgb("ffffff"), (255, 255, 255))
+
+    def test_opacity_conversion_keeps_visible_window_hit_testable(self):
+        self.assertEqual(opacity_to_alpha_byte(100), 255)
+        self.assertEqual(opacity_to_alpha_byte(92), 235)
+        self.assertEqual(opacity_to_alpha_byte(0), 1)
+
+    def test_client_mica_applied_flag_is_explicit(self):
+        class FakeRoot:
+            pass
+
+        root = FakeRoot()
+        self.assertFalse(is_client_mica_applied(root))
+        set_client_mica_applied(root, True)
+        self.assertTrue(is_client_mica_applied(root))
+        set_client_mica_applied(root, False)
+        self.assertFalse(is_client_mica_applied(root))
+
+    def test_missing_native_style_clears_mica_state(self):
+        class FakeRoot:
+            def __init__(self):
+                self.attributes = []
+
+            def wm_attributes(self, name, value):
+                self.attributes.append((name, value))
+
+        root = FakeRoot()
+        set_client_mica_applied(root, True)
+        with patch.object(ui_theme, "pywinstyles", None):
+            self.assertFalse(apply_native_window_style(root))
+
+        self.assertFalse(is_client_mica_applied(root))
+        self.assertEqual(
+            root.attributes,
+            [("-transparentcolor", "")],
+        )
 
 
 class FakeRoot:

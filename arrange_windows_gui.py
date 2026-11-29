@@ -1,25 +1,35 @@
 import tkinter as tk
 from tkinter import font as tkfont
-from tkinter import ttk, messagebox, scrolledtext
+from tkinter import ttk, messagebox
+import logging
+import os
+import threading
 from PIL import Image, ImageTk
 import win32gui
 import win32process
 import win32api
 import win32con
 import psutil
-import io
-import struct
 import ctypes
-import pythoncom
 import queue
 import sys
+from app_logging import configure_logging
 from window_occlusion_monitor import (
     WindowOcclusionMonitor,
     format_monitor_event,
     is_current_process_window,
 )
 from cursor_raise_monitor import CursorRaiseMonitor
-from config_manager import ConfigManager
+from config_manager import (
+    ConfigManager,
+    MAX_WINDOW_OFFSET,
+    MAX_WINDOW_OPACITY,
+    MIN_WINDOW_HEIGHT,
+    MIN_WINDOW_OFFSET,
+    MIN_WINDOW_OPACITY,
+    MIN_WINDOW_WIDTH,
+)
+from mica_input_shield import MicaInputShield
 from startup_manager import (
     StartupManager,
     startup_requested,
@@ -33,31 +43,38 @@ from tray_manager import (
     show_single_instance_message,
 )
 from ui_theme import (
+    CLIENT_TRANSPARENT_KEY,
     FONT_FAMILY,
     SystemThemeFollower,
     apply_app_theme,
     apply_native_window_style,
+    apply_window_opacity,
     configure_tk_scaling,
     enable_dpi_awareness,
     get_theme_palette,
     get_switch_checkbutton_style,
     hex_to_rgb,
+    is_client_mica_applied,
     normalize_theme_preference,
     refresh_combobox_popdown_style,
 )
-from ui_background import create_gradient_background
 try:
-    from pyvda import VirtualDesktop, get_virtual_desktops
+    from pyvda import get_virtual_desktops
     PYVDA_AVAILABLE = True
-except ImportError:
+    PYVDA_IMPORT_ERROR = None
+except ImportError as exc:
     PYVDA_AVAILABLE = False
-    print("pyvda 库不可用，将使用物理显示器")
+    PYVDA_IMPORT_ERROR = exc
 
 
 STARTUP_INITIALIZATION_DELAY_MS = 20_000
 WINDOW_TITLE = "Arrwin"
 WINDOW_LIST_ROW_HEIGHT = 30
 WINDOW_LIST_TOP_PADDING = 3
+WINDOW_RENDER_BATCH_SIZE = 16
+WINDOW_ICON_CACHE_LIMIT = 256
+
+logger = logging.getLogger(__name__)
 
 
 def is_monochrome_icon(image, minimum_pixels=8, max_channel_span=24):
@@ -88,6 +105,18 @@ class WindowArranger:
         self.window_list = []  # 存储 (hwnd, title, var) 的列表
         self.window_rows = {}
         self.window_list_icons = {}
+        self.window_refresh_events = queue.Queue()
+        self._window_refresh_running = False
+        self._window_refresh_pending = False
+        self._window_refresh_poll_id = None
+        self._window_render_active = False
+        self._window_render_queue = []
+        self._window_render_selected = set()
+        self._window_render_skipped = 0
+        self._window_render_index = 0
+        self._window_icon_cache = {}
+        self._window_icon_photo_cache = {}
+        self._window_icon_cache_lock = threading.Lock()
         self._window_list_content_height = 1
         self.config_manager = ConfigManager()  # 初始化配置管理器
         self.startup_mode = startup_mode
@@ -99,28 +128,27 @@ class WindowArranger:
         self._initial_height = None  # 记录初始高度
         self._is_resizing = False  # 是否正在调整大小
         self.desktop_var = tk.StringVar(value='全部桌面')  # 当前选择的桌面
-        self.virtual_desktops = []  # 存储虚拟桌面 GUID 列表
+        self.desktop_sources = []
         self.monitor_events = queue.Queue()
         self.tray_events = queue.Queue()
         self.occlusion_monitor = None
         self.cursor_raise_monitor = None
         self.tray_controller = None
+        self.mica_input_shield = None
         self._in_tray = False
         self._exiting = False
         self._tray_hint_shown = False
         self._last_window_state = 'normal'
         self._startup_initialization_id = None
-        self._background_jobs = {}
-        self._background_photos = {}
-        self._background_items = {}
-        self._background_keys = {}
         self._opacity_save_id = None
+        self._mica_shield_sync_id = None
 
         # 绑定窗口大小改变事件
         self.root.bind('<Configure>', self.on_window_configure)
         # 绑定鼠标释放事件
         self.root.bind('<ButtonRelease-1>', self.on_mouse_release)
         self.root.bind('<Unmap>', self.on_window_unmap)
+        self.root.bind('<Map>', self.on_window_map)
 
         self.setup_ui()
         self.theme_follower = SystemThemeFollower(
@@ -129,9 +157,7 @@ class WindowArranger:
             on_change=self.on_system_theme_changed,
             initial_mode=self.theme_mode,
         )
-        self.root.after_idle(
-            lambda: apply_native_window_style(self.root)
-        )
+        self.root.after_idle(self.apply_window_native_style)
         self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
         tray_started = self.start_tray()
         self.root.after(250, self.poll_monitor_events)
@@ -157,6 +183,7 @@ class WindowArranger:
             self.root.after(0, self.start_saved_monitors)
             if self.theme_preference == 'system':
                 self.theme_follower.start()
+        self.root.after(120, self.schedule_mica_input_shield_sync)
 
     def on_window_configure(self, event):
         """窗口配置改变事件（开始调整大小时）"""
@@ -174,12 +201,117 @@ class WindowArranger:
             self._initial_height = current_height
         if current_width != self._initial_width or current_height != self._initial_height:
             self._is_resizing = True
+        self.schedule_mica_input_shield_sync()
+
+    def on_window_map(self, event):
+        if event.widget != self.root:
+            return
+        self.schedule_mica_input_shield_sync()
 
     def on_window_unmap(self, event):
         """Minimize to the notification area instead of the taskbar."""
-        if event.widget != self.root or self._in_tray or self._exiting:
+        if event.widget != self.root:
+            return
+        self.hide_mica_input_shield()
+        if self._in_tray or self._exiting:
             return
         self.root.after_idle(self.hide_if_minimized)
+
+    def apply_window_native_style(self):
+        """Apply native styles and create or refresh the Mica input floor."""
+        if self._exiting or not self._root_exists():
+            return
+        apply_native_window_style(self.root)
+        self.refresh_client_mica_surfaces()
+        self.apply_current_window_opacity()
+        self.ensure_mica_input_shield()
+        self.schedule_mica_input_shield_sync()
+
+    def refresh_client_mica_surfaces(self):
+        """Apply visible surfaces only after native Mica succeeds or falls back."""
+        if self._exiting or not self._root_exists():
+            return
+        applied = is_client_mica_applied(self.root)
+        if getattr(self.root, "_arrwin_ui_mica_applied", None) != applied:
+            self.theme_mode = apply_app_theme(self.root, self.theme_mode)
+            self.root._arrwin_ui_mica_applied = applied
+            refresh_combobox_popdown_style(
+                self.root,
+                self.desktop_combobox,
+            )
+        palette = get_theme_palette(self.root)
+        client_surface = (
+            CLIENT_TRANSPARENT_KEY
+            if applied
+            else palette['window_bg']
+        )
+        self.background_canvas.configure(bg=client_surface)
+        self.window_list_canvas.configure(bg=palette['window_bg'])
+        self.root.after_idle(self.layout_background_content)
+
+    def apply_current_window_opacity(self):
+        try:
+            opacity = int(round(self.opacity_var.get()))
+        except (AttributeError, tk.TclError, TypeError, ValueError):
+            opacity = self.config_manager.get_window_opacity()
+        apply_window_opacity(
+            self.root,
+            opacity,
+            (
+                CLIENT_TRANSPARENT_KEY
+                if is_client_mica_applied(self.root)
+                else None
+            ),
+        )
+
+    def ensure_mica_input_shield(self):
+        if (
+            self.mica_input_shield is not None
+            or not is_client_mica_applied(self.root)
+        ):
+            return
+        try:
+            palette = get_theme_palette(self.root)
+            self.mica_input_shield = MicaInputShield(
+                self.root,
+                background=palette['window_bg'],
+            )
+        except Exception as exc:
+            logger.exception("创建 Mica 输入底板失败")
+
+    def schedule_mica_input_shield_sync(self):
+        if self._exiting or self._mica_shield_sync_id is not None:
+            return
+        try:
+            self._mica_shield_sync_id = self.root.after_idle(
+                self.sync_mica_input_shield
+            )
+        except tk.TclError:
+            pass
+
+    def sync_mica_input_shield(self):
+        self._mica_shield_sync_id = None
+        if self._exiting:
+            return
+        if self.mica_input_shield is None:
+            self.ensure_mica_input_shield()
+        if self.mica_input_shield is None:
+            return
+        if self._in_tray:
+            self.mica_input_shield.hide()
+            return
+        try:
+            state = self.root.state()
+        except tk.TclError:
+            return
+        if state in ('normal', 'zoomed'):
+            self.mica_input_shield.show()
+        else:
+            self.mica_input_shield.hide()
+
+    def hide_mica_input_shield(self):
+        if self.mica_input_shield is not None:
+            self.mica_input_shield.hide()
 
     def hide_if_minimized(self):
         if self._in_tray or self._exiting:
@@ -219,6 +351,7 @@ class WindowArranger:
             if state in ('normal', 'zoomed'):
                 self._last_window_state = state
             self._in_tray = True
+            self.hide_mica_input_shield()
             self.root.withdraw()
         except tk.TclError:
             self._in_tray = False
@@ -246,9 +379,7 @@ class WindowArranger:
                 self.root.state('zoomed')
             self.root.lift()
             self.root.focus_force()
-            self.root.after_idle(
-                lambda: apply_native_window_style(self.root)
-            )
+            self.root.after_idle(self.apply_window_native_style)
             if (
                 self.theme_follower is not None
                 and self.theme_preference == 'system'
@@ -279,11 +410,22 @@ class WindowArranger:
             # 获取实际窗口尺寸
             actual_width = self.root.winfo_width()
             actual_height = self.root.winfo_height()
-            print(f"鼠标释放，保存窗口尺寸: {actual_width}x{actual_height}")
+            logger.debug(
+                "保存窗口尺寸: %sx%s",
+                actual_width,
+                actual_height,
+            )
             self.config_manager.set_window_size(actual_width, actual_height)
             self._initial_width = actual_width
             self._initial_height = actual_height
             self._is_resizing = False
+
+    def update_window_title(self, *args):
+        """Mirror the current status text into the native title bar."""
+        del args
+        status = str(self.status_var.get()).strip()
+        title = "{0} - {1}".format(WINDOW_TITLE, status)
+        self.root.title(title if status else WINDOW_TITLE)
 
     def on_system_theme_changed(self, mode):
         """Reapply the theme and theme-dependent controls at runtime."""
@@ -297,13 +439,18 @@ class WindowArranger:
 
         self.theme_mode = apply_app_theme(self.root, mode)
         palette = get_theme_palette(self.root)
+        client_surface = (
+            CLIENT_TRANSPARENT_KEY
+            if is_client_mica_applied(self.root)
+            else palette['window_bg']
+        )
         if hasattr(self, 'background_canvas'):
             self.background_canvas.configure(
-                bg=palette['window_bg'],
+                bg=client_surface,
             )
         if hasattr(self, 'window_list_canvas'):
             self.window_list_canvas.configure(
-                bg=palette['surface_alt'],
+                bg=palette['window_bg'],
             )
         refresh_combobox_popdown_style(
             self.root,
@@ -311,44 +458,27 @@ class WindowArranger:
         )
         self.refresh_window_list()
         self.root.after_idle(self.layout_background_content)
-        self.root.after_idle(
-            lambda: self.schedule_background_refresh(
-                self.background_canvas,
-                'main',
-            )
-        )
-        self.root.after_idle(
-            lambda: self.schedule_background_refresh(
-                self.window_list_canvas,
-                'list',
-            )
-        )
         if first_visible is not None:
             self.root.after_idle(
                 lambda: self.window_list_canvas.yview_moveto(
                     first_visible
                 )
             )
-        self.root.after_idle(
-            lambda: apply_native_window_style(self.root)
-        )
+        self.root.after_idle(self.apply_window_native_style)
 
     def on_background_canvas_configure(self, event):
         if event.widget is not self.background_canvas:
             return
         self.layout_background_content()
-        self.schedule_background_refresh(
-            self.background_canvas,
-            'main',
-        )
 
     def layout_background_content(self):
-        """Place content sections above the generated gradient canvas."""
+        """Place content sections above the native client backdrop."""
+        if self._exiting or not self._root_exists():
+            return
         required = (
             'background_canvas',
             'settings_frame',
             'action_frame',
-            'status_bar',
             'invert_selection_button',
             'deselect_all_button',
             'refresh_list_button',
@@ -368,7 +498,6 @@ class WindowArranger:
         gap = 10
         available_width = max(200, width - 2 * margin)
         settings_height = self.settings_frame.winfo_reqheight()
-        status_height = self.status_bar.winfo_reqheight()
         action_height = self.action_frame.winfo_reqheight()
         controls_height = max(
             self.invert_selection_button.winfo_reqheight(),
@@ -379,13 +508,9 @@ class WindowArranger:
 
         controls_y = margin + settings_height + gap
         list_top = controls_y + controls_height + gap
-        status_y = max(
-            list_top + 140,
-            height - margin - status_height,
-        )
         action_y = max(
             list_top + 100,
-            status_y - gap - action_height,
+            height - margin - action_height,
         )
         list_height = max(100, action_y - gap - list_top)
 
@@ -432,102 +557,14 @@ class WindowArranger:
             y=action_y,
             anchor='n',
         )
-        self.status_bar.place(
-            x=margin,
-            y=status_y,
-            width=available_width,
-        )
-
-    def schedule_background_refresh(self, canvas, key):
-        """Debounce gradient regeneration for a canvas."""
-        previous = self._background_jobs.pop(key, None)
-        if previous is not None:
-            try:
-                self.root.after_cancel(previous)
-            except tk.TclError:
-                pass
-        self._background_jobs[key] = self.root.after(
-            120,
-            lambda: self.render_background(canvas, key),
-        )
-
-    def render_background(self, canvas, key):
-        """Generate and cache the current theme's gradient background."""
-        self._background_jobs.pop(key, None)
-        try:
-            if not canvas.winfo_exists():
-                return
-            width = max(1, canvas.winfo_width())
-            height = max(1, canvas.winfo_height())
-            cache_key = (key, width, height, self.theme_mode)
-            if (
-                self._background_keys.get(key) == cache_key
-                and key in self._background_photos
-            ):
-                self._place_background_item(canvas, key)
-                return
-
-            image = create_gradient_background(
-                resource_path('assets', 'bg.png'),
-                (width, height),
-                self.theme_mode,
-            )
-            photo = ImageTk.PhotoImage(image, master=self.root)
-            self._background_photos[key] = photo
-            self._background_keys[key] = cache_key
-            self._place_background_item(canvas, key)
-        except Exception as exc:
-            print("生成界面渐变背景失败: {0}".format(exc))
-
-    def _place_background_item(self, canvas, key):
-        photo = self._background_photos.get(key)
-        if photo is None:
-            return
-
-        item_id = self._background_items.get(key)
-        if item_id is None:
-            item_id = canvas.create_image(
-                0,
-                0,
-                anchor='nw',
-                image=photo,
-                tags=('gradient_background',),
-            )
-            self._background_items[key] = item_id
-        else:
-            canvas.itemconfigure(item_id, image=photo)
-
-        if key == 'list':
-            self.keep_list_background_visible()
-        canvas.tag_lower(item_id)
-
-    def keep_list_background_visible(self):
-        """Keep the list gradient fixed to the visible canvas viewport."""
-        item_id = self._background_items.get('list')
-        if item_id is None:
-            return
-        try:
-            self.window_list_canvas.coords(
-                item_id,
-                0,
-                self.window_list_canvas.canvasy(0),
-            )
-            self.window_list_canvas.tag_lower(item_id)
-        except tk.TclError:
-            pass
 
     def on_list_canvas_scroll(self, *args):
         self.window_list_canvas.yview(*args)
-        self.keep_list_background_visible()
 
     def on_list_canvas_configure(self, event):
         if event.widget is not self.window_list_canvas:
             return
         self.update_window_list_scrollregion()
-        self.schedule_background_refresh(
-            self.window_list_canvas,
-            'list',
-        )
 
     def update_window_list_scrollregion(self):
         canvas = self.window_list_canvas
@@ -538,15 +575,11 @@ class WindowArranger:
             1,
         )
         canvas.configure(scrollregion=(0, 0, width, height))
-        self.keep_list_background_visible()
 
     def setup_ui(self):
         """初始化界面"""
         self.root._arrwin_client_mica_enabled = (
             self.config_manager.get_experimental_client_mica()
-        )
-        self.root._arrwin_client_mica_alpha = (
-            self.config_manager.get_window_opacity() / 100.0
         )
         self.theme_mode = apply_app_theme(
             self.root,
@@ -562,18 +595,26 @@ class WindowArranger:
             pass
 
         # 从配置文件加载窗口尺寸
-        width = max(self.config_manager.get_window_width(), 820)
+        width = max(
+            self.config_manager.get_window_width(),
+            MIN_WINDOW_WIDTH,
+        )
         height = self.config_manager.get_window_height()
         self.root.geometry(f'{width}x{height}')
-        self.root.minsize(820, 600)
+        self.root.minsize(MIN_WINDOW_WIDTH, MIN_WINDOW_HEIGHT)
         self.root.resizable(True, True)
 
-        # 背景画布承载渐变，内容区块置于其上层
+        client_surface = (
+            CLIENT_TRANSPARENT_KEY
+            if is_client_mica_applied(self.root)
+            else palette['window_bg']
+        )
+        # 客户区使用颜色键透出桌面，内容区块置于其上层
         self.background_canvas = tk.Canvas(
             self.root,
             highlightthickness=0,
             borderwidth=0,
-            bg=palette['window_bg'],
+            bg=client_surface,
         )
         self.background_canvas.grid(
             row=0,
@@ -607,8 +648,8 @@ class WindowArranger:
         )
         offset_spinbox = ttk.Spinbox(
             settings_frame,
-            from_=10,
-            to=200,
+            from_=MIN_WINDOW_OFFSET,
+            to=MAX_WINDOW_OFFSET,
             textvariable=self.offset_var,
             width=10,
             increment=5
@@ -675,8 +716,8 @@ class WindowArranger:
         )
         self.opacity_scale = ttk.Scale(
             opacity_controls,
-            from_=85,
-            to=100,
+            from_=MIN_WINDOW_OPACITY,
+            to=MAX_WINDOW_OPACITY,
             orient=tk.HORIZONTAL,
             length=110,
             variable=self.opacity_var,
@@ -858,7 +899,7 @@ class WindowArranger:
         try:
             startup_enabled = self.startup_manager.is_enabled()
         except Exception as exc:
-            print("读取自动启动设置失败: {0}".format(exc))
+            logger.warning("读取自动启动设置失败", exc_info=True)
         self.startup_var = tk.BooleanVar(value=startup_enabled)
         self.startup_check = ttk.Checkbutton(
             settings_frame,
@@ -904,7 +945,7 @@ class WindowArranger:
             self.background_canvas,
             highlightthickness=0,
             borderwidth=0,
-            bg=palette['surface_alt'],
+            bg=palette['window_bg'],
         )
         canvas = self.window_list_canvas
         self.list_scrollbar = ttk.Scrollbar(
@@ -922,17 +963,13 @@ class WindowArranger:
         # 鼠标滚轮支持
         def _on_mousewheel(event):
             canvas.yview_scroll(int(-1*(event.delta/120)), "units")
-            self.keep_list_background_visible()
         canvas.bind_all("<MouseWheel>", _on_mousewheel)
-        self.root.after_idle(
-            lambda: self.schedule_background_refresh(
-                self.window_list_canvas,
-                'list',
-            )
-        )
 
         # 操作按钮区域
-        self.action_frame = ttk.Frame(self.background_canvas)
+        self.action_frame = ttk.Frame(
+            self.background_canvas,
+            style='Mica.TFrame',
+        )
         action_frame = self.action_frame
 
         # 开始排列按钮
@@ -954,23 +991,20 @@ class WindowArranger:
             style='Strong.TButton',
         ).grid(row=0, column=1)
 
-        # 状态栏
+        # 状态文字显示在原生标题栏
         self.status_var = tk.StringVar(value='就绪')
-        self.status_bar = ttk.Label(
-            self.background_canvas,
-            textvariable=self.status_var,
-            style='Status.TLabel',
-            anchor=tk.W,
-            justify=tk.LEFT,
-            wraplength=max(300, width - 40),
+        self.status_var.trace_add(
+            'write',
+            self.update_window_title,
         )
+        self.update_window_title()
         self.root.after_idle(self.layout_background_content)
-        self.root.after_idle(
-            lambda: self.schedule_background_refresh(
-                self.background_canvas,
-                'main',
-            )
-        )
+
+    def _root_exists(self):
+        try:
+            return bool(self.root.winfo_exists())
+        except tk.TclError:
+            return False
 
     def start_saved_monitors(self):
         """Restore monitor state after the window has been created."""
@@ -1010,7 +1044,10 @@ class WindowArranger:
     def on_window_offset_changed(self, event=None):
         del event
         try:
-            offset = max(10, min(200, int(self.offset_var.get())))
+            offset = max(
+                MIN_WINDOW_OFFSET,
+                min(MAX_WINDOW_OFFSET, int(self.offset_var.get())),
+            )
         except (tk.TclError, TypeError, ValueError):
             offset = self.config_manager.get_window_offset()
         self.offset_var.set(offset)
@@ -1019,7 +1056,13 @@ class WindowArranger:
     def on_opacity_changed(self, value=None):
         del value
         try:
-            opacity = max(85, min(100, int(round(self.opacity_var.get()))))
+            opacity = max(
+                MIN_WINDOW_OPACITY,
+                min(
+                    MAX_WINDOW_OPACITY,
+                    int(round(self.opacity_var.get())),
+                ),
+            )
         except (tk.TclError, TypeError, ValueError):
             opacity = self.config_manager.get_window_opacity()
 
@@ -1027,13 +1070,7 @@ class WindowArranger:
         self.opacity_value_label.configure(
             text='{0}%'.format(opacity),
         )
-        self.root._arrwin_client_mica_alpha = opacity / 100.0
-        if (
-            self.root._arrwin_client_mica_enabled
-            and sys.platform == 'win32'
-            and sys.getwindowsversion().build >= 22000
-        ):
-            self.root.wm_attributes('-alpha', opacity / 100.0)
+        self.apply_current_window_opacity()
 
         if self._opacity_save_id is not None:
             try:
@@ -1073,8 +1110,8 @@ class WindowArranger:
         if enabled:
             self.start_auto_monitor()
         else:
-            self.stop_auto_monitor()
-            self.status_var.set('遮挡监控已暂停')
+            if self.stop_auto_monitor():
+                self.status_var.set('遮挡监控已暂停')
 
     def on_overlap_nudge_changed(self):
         enabled = self.overlap_nudge_var.get()
@@ -1095,8 +1132,8 @@ class WindowArranger:
         if enabled:
             self.start_ctrl_move_monitor()
         else:
-            self.stop_ctrl_move_monitor()
-            self.status_var.set('Ctrl 悬停提升已暂停')
+            if self.stop_ctrl_move_monitor():
+                self.status_var.set('Ctrl 悬停提升已暂停')
 
     def on_ctrl_move_required_changed(self):
         required = self.ctrl_move_required_var.get()
@@ -1145,11 +1182,19 @@ class WindowArranger:
 
     def stop_ctrl_move_monitor(self):
         if self.cursor_raise_monitor is None:
-            return
+            return True
         try:
-            self.cursor_raise_monitor.stop()
-        finally:
-            self.cursor_raise_monitor = None
+            stopped = self.cursor_raise_monitor.stop()
+        except Exception as exc:
+            self.status_var.set(
+                f'Ctrl 悬停监控停止失败：{exc}'
+            )
+            return False
+        if not stopped:
+            self.status_var.set('Ctrl 悬停监控线程仍在退出，请稍后重试')
+            return False
+        self.cursor_raise_monitor = None
+        return True
 
     def start_auto_monitor(self):
         if self.occlusion_monitor is not None and self.occlusion_monitor.is_running:
@@ -1173,11 +1218,17 @@ class WindowArranger:
 
     def stop_auto_monitor(self):
         if self.occlusion_monitor is None:
-            return
+            return True
         try:
-            self.occlusion_monitor.stop()
-        finally:
-            self.occlusion_monitor = None
+            stopped = self.occlusion_monitor.stop()
+        except Exception as exc:
+            self.status_var.set(f'遮挡监控停止失败：{exc}')
+            return False
+        if not stopped:
+            self.status_var.set('遮挡监控线程仍在退出，请稍后重试')
+            return False
+        self.occlusion_monitor = None
+        return True
 
     def poll_monitor_events(self):
         while True:
@@ -1194,14 +1245,39 @@ class WindowArranger:
                 'raised',
                 'error',
             ):
+                if event.kind == 'error':
+                    logger.error(
+                        "监控事件: %s",
+                        format_monitor_event(event),
+                    )
+                else:
+                    logger.info(
+                        "监控事件: %s",
+                        format_monitor_event(event),
+                    )
                 self.status_var.set(format_monitor_event(event))
 
-        self.root.after(250, self.poll_monitor_events)
+        if not self._exiting:
+            self.root.after(250, self.poll_monitor_events)
 
     def exit_app(self):
         if self._exiting:
             return
         self._exiting = True
+        for after_id in (
+            self._window_refresh_poll_id,
+            self._mica_shield_sync_id,
+            self._startup_initialization_id,
+        ):
+            if after_id is None:
+                continue
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        self._window_refresh_poll_id = None
+        self._mica_shield_sync_id = None
+        self._startup_initialization_id = None
         if self._opacity_save_id is not None:
             try:
                 self.root.after_cancel(self._opacity_save_id)
@@ -1216,6 +1292,10 @@ class WindowArranger:
             self.tray_controller = None
         self.stop_auto_monitor()
         self.stop_ctrl_move_monitor()
+        self.hide_mica_input_shield()
+        if self.mica_input_shield is not None:
+            self.mica_input_shield.destroy()
+            self.mica_input_shield = None
         self.root.destroy()
 
     def is_normal_window(self, hwnd):
@@ -1243,181 +1323,139 @@ class WindowArranger:
             screen_width = win32api.GetSystemMetrics(0)  # SM_CXSCREEN
             screen_height = win32api.GetSystemMetrics(1)  # SM_CYSCREEN
 
-            # 打印调试信息
-            print(f"窗口: {title}, 尺寸: {width}x{height}, 屏幕: {screen_width}x{screen_height}")
+            logger.debug(
+                "窗口候选: %s, 尺寸: %sx%s, 屏幕: %sx%s",
+                title,
+                width,
+                height,
+                screen_width,
+                screen_height,
+            )
 
             # 忽略全屏窗体：窗口尺寸接近或等于屏幕尺寸
             # 使用更宽松的判断：宽度和高度都大于屏幕的95%
             if width > screen_width * 0.95 and height > screen_height * 0.95:
-                print(f"  -> 被过滤（全屏）")
+                logger.debug("窗口被过滤（全屏）: %s", title)
                 return False
 
-        except Exception as e:
-            print(f"异常: {e}")
+        except Exception:
+            logger.warning("检查窗口信息失败", exc_info=True)
             return False
 
         return True
 
     def refresh_monitor_list(self):
-        """刷新虚拟桌面列表"""
-        self.virtual_desktops = []
-        desktop_names = ['全部桌面']
-        self.virtual_desktops.append(None)  # 全部桌面对应的 GUID 为 None
-
+        """Refresh virtual desktops or physical monitor fallbacks."""
         try:
             if PYVDA_AVAILABLE:
-                print("使用 pyvda 库获取虚拟桌面")
-                # 使用 pyvda 获取所有虚拟桌面
                 desktops = get_virtual_desktops()
+                if desktops:
+                    sources = [self._all_desktop_source()]
+                    for index, desktop in enumerate(desktops, 1):
+                        sources.append({
+                            'kind': 'virtual',
+                            'id': str(desktop.id).upper(),
+                            'name': f"桌面 {index}",
+                        })
+                    self._set_desktop_sources(sources)
+                    return
+            self._set_desktop_sources(
+                self._collect_physical_monitor_sources()
+            )
+        except Exception:
+            logger.exception("获取虚拟桌面失败，回退到物理显示器")
+            self._set_desktop_sources(
+                self._collect_physical_monitor_sources()
+            )
 
-                # 为每个虚拟桌面创建一个条目
-                desktop_names.clear()
-                desktop_names.append('全部桌面')
-                self.virtual_desktops = [None]
+    @staticmethod
+    def _all_desktop_source():
+        return {
+            'kind': 'all',
+            'id': None,
+            'name': '全部桌面',
+        }
 
-                for idx, desktop in enumerate(desktops, 1):
-                    # 获取桌面名称（pyvda 会自动编号）
-                    desktop_name = f"桌面 {idx}"
-                    desktop_names.append(desktop_name)
-                    # 存储 GUID 字符串（确保格式一致）
-                    guid_str = str(desktop.id).upper()
-                    self.virtual_desktops.append(guid_str)
-                    print(f"发现虚拟桌面: {desktop_name}, GUID: {guid_str}")
+    def _set_desktop_sources(self, sources):
+        current = self.desktop_var.get()
+        self.desktop_sources = sources
+        names = [source['name'] for source in sources]
+        self.desktop_combobox['values'] = names
+        if current not in names:
+            self.desktop_var.set(names[0])
+        logger.info(
+            "检测到 %s 个桌面或显示器来源",
+            len(sources) - 1,
+        )
 
-                print(f"总共发现 {len(desktops)} 个虚拟桌面")
-
-            else:
-                print("pyvda 不可用，尝试使用 Windows API")
-                # 回退到之前的实现
-                pythoncom.CoInitialize()
-
-                # 枚举所有窗口并收集它们的虚拟桌面 ID
-                desktop_guids = []
-                desktop_window_counts = {}
-
-                def collect_desktops(hwnd, extra):
-                    if win32gui.IsWindowVisible(hwnd) and win32gui.GetWindowText(hwnd):
-                        try:
-                            desktop_id = self.get_window_desktop_id(hwnd)
-                            if desktop_id:
-                                if desktop_id not in desktop_guids:
-                                    desktop_guids.append(desktop_id)
-                                    desktop_window_counts[desktop_id] = 0
-                                desktop_window_counts[desktop_id] += 1
-                        except Exception as e:
-                            print(f"获取窗口桌面ID失败: {e}")
-                    return True
-
-                win32gui.EnumWindows(collect_desktops, None)
-
-                # 为每个虚拟桌面创建一个条目
-                desktop_names.clear()
-                desktop_names.append('全部桌面')
-                self.virtual_desktops = [None]
-
-                for idx, guid in enumerate(desktop_guids, 1):
-                    window_count = desktop_window_counts.get(guid, 0)
-                    desktop_name = f"桌面 {idx} ({window_count} 个窗口)"
-                    desktop_names.append(desktop_name)
-                    self.virtual_desktops.append(guid)
-                    print(f"发现虚拟桌面: {desktop_name}, ID: {guid}")
-
-                print(f"总共发现 {len(desktop_guids)} 个虚拟桌面")
-
-        except Exception as e:
-            print(f"获取虚拟桌面失败，使用物理显示器: {e}")
-            import traceback
-            traceback.print_exc()
-            self._enumerate_physical_monitors(desktop_names)
-
-        # 更新下拉框
+    def _collect_physical_monitor_sources(self):
+        """Return the all-desktop entry plus every physical monitor."""
+        sources = [self._all_desktop_source()]
         try:
-            self.desktop_combobox['values'] = desktop_names
-            print(f"检测到 {len(self.virtual_desktops) - 1} 个桌面，已更新下拉框")
-        except Exception as e:
-            print(f"更新下拉框失败: {e}")
+            monitors = win32api.EnumDisplayMonitors(None, None)
+        except Exception:
+            logger.exception("枚举物理显示器失败")
+            return sources
 
-    def _enumerate_physical_monitors(self, desktop_names):
-        """枚举物理显示器（备选方案）"""
-        self.virtual_desktops = []
-        desktop_names.clear()
-        desktop_names.append('全部桌面')
-        self.virtual_desktops.append(None)
-
-        def callback(hmonitor, hdc, rect, data):
+        for hmonitor, hdc, monitor_rect in monitors:
+            del hdc, monitor_rect
             try:
                 monitor_info = win32api.GetMonitorInfo(hmonitor)
                 work_area = monitor_info.get('Work')
                 if work_area:
                     left, top, right, bottom = work_area
-                    width = right - left
-                    height = bottom - top
-
-                    monitor_name = f"显示器 {len(self.virtual_desktops)} ({width}x{height})"
-                    desktop_names.append(monitor_name)
-                    self.virtual_desktops.append(hmonitor)
-
-                    print(f"发现监视器: {monitor_name}")
-            except Exception as e:
-                print(f"获取监视器信息失败: {e}")
-            return True
-
-        try:
-            win32api.EnumDisplayMonitors(None, None, callback, 0)
-        except Exception as e:
-            print(f"枚举监视器失败: {e}")
+                    sources.append({
+                        'kind': 'monitor',
+                        'id': int(hmonitor),
+                        'name': (
+                            f"显示器 {len(sources)} "
+                            f"({right - left}x{bottom - top})"
+                        ),
+                    })
+            except Exception:
+                logger.exception("获取物理显示器信息失败")
+        return sources
 
     def get_window_desktop_id(self, hwnd):
         """获取窗口所属的虚拟桌面 ID"""
+        if not PYVDA_AVAILABLE:
+            return None
         try:
-            if PYVDA_AVAILABLE:
-                # 使用 pyvda 获取窗口的虚拟桌面
-                # 通过检查每个桌面，看窗口是否在其中
-                from pyvda import get_virtual_desktops, VirtualDesktop
-
-                desktops = get_virtual_desktops()
-
-                # 获取窗口在当前桌面的状态
-                try:
-                    # 获取当前桌面
-                    current = VirtualDesktop.current()
-
-                    # 检查窗口是否在当前桌面可见
-                    # 这是一个简化的方法
-                    is_on_current = win32gui.IsWindowVisible(hwnd)
-
-                    # 尝试使用 pyvda 的 AppView
-                    from pyvda import AppView
-                    appview = AppView(hwnd)
-                    desktop = appview.desktop
-                    return str(desktop.id).upper()
-
-                except Exception as e:
-                    # 如果 AppView 失败，返回 None
-                    print(f"AppView 失败: {e}")
-                    return None
-            else:
-                return None
-
-        except Exception as e:
-            print(f"获取窗口虚拟桌面失败: {e}")
+            from pyvda import AppView
+            appview = AppView(hwnd)
+            desktop = appview.desktop
+            return str(desktop.id).upper()
+        except Exception:
+            logger.debug("获取窗口虚拟桌面失败", exc_info=True)
             return None
 
     def on_desktop_changed(self, event=None):
         """当桌面选择改变时"""
         selected = self.desktop_var.get()
-        print(f"桌面选择改变: {selected}")
-        # 刷新窗口列表
+        logger.info("桌面选择改变: %s", selected)
         self.refresh_window_list()
 
-    def get_window_icon(self, exe_path, size=(20, 20)):
-        """从可执行文件获取图标，保留颜色位图的原始 alpha。"""
+    def get_window_icon_image(
+        self,
+        exe_path,
+        size=(20, 20),
+        foreground_rgb=(26, 26, 26),
+        theme_mode="light",
+    ):
+        """Extract a worker-safe PIL icon and cache it by theme."""
         try:
             if not exe_path:
                 return None
+            cache_key = (
+                exe_path,
+                tuple(size),
+                tuple(foreground_rgb),
+                theme_mode,
+            )
+            with self._window_icon_cache_lock:
+                if cache_key in self._window_icon_cache:
+                    return self._window_icon_cache[cache_key]
 
-            palette = get_theme_palette(self.root)
-            foreground_rgb = hex_to_rgb(palette["text"])
             large_icons, small_icons = win32gui.ExtractIconEx(
                 exe_path,
                 0,
@@ -1501,7 +1539,14 @@ class WindowArranger:
                     size,
                     Image.Resampling.LANCZOS,
                 )
-                return ImageTk.PhotoImage(icon_image)
+                with self._window_icon_cache_lock:
+                    if (
+                        len(self._window_icon_cache)
+                        >= WINDOW_ICON_CACHE_LIMIT
+                    ):
+                        self._window_icon_cache.clear()
+                    self._window_icon_cache[cache_key] = icon_image
+                return icon_image
             finally:
                 if hbm_mask:
                     win32gui.DeleteObject(hbm_mask)
@@ -1509,10 +1554,12 @@ class WindowArranger:
                     win32gui.DeleteObject(hbm_color)
                 for icon in (large_icons or []) + (small_icons or []):
                     win32gui.DestroyIcon(icon)
-        except Exception as e:
-            print(f"获取图标失败 ({exe_path}): {e}")
-            import traceback
-            traceback.print_exc()
+        except Exception:
+            logger.debug(
+                "获取窗口图标失败: %s",
+                exe_path,
+                exc_info=True,
+            )
             return None
 
     def get_window_process_info(self, hwnd):
@@ -1535,244 +1582,384 @@ class WindowArranger:
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 cmdline = f"PID: {pid} (无法获取详细信息)"
 
-            # 获取图标
-            icon = self.get_window_icon(exe_path)
-
             return {
                 'pid': pid,
                 'cmdline': cmdline,
                 'exe_path': exe_path,
-                'icon': icon
             }
-        except Exception as e:
-            print(f"获取进程信息失败: {e}")
+        except Exception:
+            logger.debug("获取进程信息失败", exc_info=True)
             return {
                 'pid': 0,
                 'cmdline': '未知',
                 'exe_path': None,
-                'icon': None
             }
 
     def get_visible_windows(self):
         """获取所有可见窗口"""
         hwnd_list = []
-
-        # 获取当前选择的桌面索引
         selected_desktop = self.desktop_var.get()
-        desktop_index = -1  # -1 表示全部桌面
-
+        selected_source = self.desktop_sources[0]
         if selected_desktop != '全部桌面':
-            # 从下拉框中获取索引
-            values = self.desktop_combobox['values']
             try:
-                desktop_index = values.index(selected_desktop) - 1  # 减1因为第一个是"全部桌面"
-                selected_desktop_obj = self.virtual_desktops[desktop_index + 1]
+                values = self.desktop_combobox['values']
+                selected_index = values.index(selected_desktop) + 1
+                selected_source = self.desktop_sources[selected_index]
+            except (ValueError, IndexError):
+                logger.warning(
+                    "无法解析桌面选择 %r，回退到全部桌面",
+                    selected_desktop,
+                )
 
-                # 获取选择桌面的 GUID（现在是字符串格式）
-                selected_desktop_guid = selected_desktop_obj
-                if isinstance(selected_desktop_guid, str):
-                    selected_desktop_guid = selected_desktop_guid.upper()
-                print(f"过滤虚拟桌面索引: {desktop_index}, GUID: {selected_desktop_guid}")
-            except (ValueError, IndexError) as e:
-                print(f"获取桌面索引失败: {e}")
-                desktop_index = -1
-                selected_desktop_obj = None
-                selected_desktop_guid = None
-        else:
-            selected_desktop_obj = None
-            selected_desktop_guid = None
+        def is_window_in_source(hwnd):
+            if selected_source['kind'] == 'virtual':
+                desktop_id = self.get_window_desktop_id(hwnd)
+                return (
+                    desktop_id is not None
+                    and desktop_id.upper()
+                    == str(selected_source['id']).upper()
+                )
+            if selected_source['kind'] == 'monitor':
+                try:
+                    current_monitor = win32api.MonitorFromWindow(
+                        hwnd,
+                        win32con.MONITOR_DEFAULTTONEAREST,
+                    )
+                    return int(current_monitor) == int(selected_source['id'])
+                except Exception:
+                    logger.debug(
+                        "获取窗口显示器失败",
+                        exc_info=True,
+                    )
+                    return False
+            return True
 
         def callback(hwnd, extra):
+            del extra
             if is_current_process_window(hwnd):
                 return True
-            if self.is_normal_window(hwnd):
-                # 如果选择了特定虚拟桌面，检查窗口是否在该桌面上
-                if desktop_index >= 0 and selected_desktop_guid:
-                    window_desktop_id = self.get_window_desktop_id(hwnd)
-
-                    if window_desktop_id is None:
-                        return True
-
-                    # 比较虚拟桌面 GUID（统一使用大写格式）
-                    if window_desktop_id.upper() == selected_desktop_guid.upper():
-                        hwnd_list.append(hwnd)
-                        print(f"✓ 窗口 {win32gui.GetWindowText(hwnd)} 在选定桌面上 (GUID: {window_desktop_id})")
-                    else:
-                        print(f"✗ 窗口 {win32gui.GetWindowText(hwnd)} 不在选定桌面上 (窗口GUID: {window_desktop_id}, 选中GUID: {selected_desktop_guid})")
-                else:
-                    # 全部桌面，都添加
-                    hwnd_list.append(hwnd)
+            if self.is_normal_window(hwnd) and is_window_in_source(hwnd):
+                hwnd_list.append(hwnd)
             return True
 
         win32gui.EnumWindows(callback, None)
         return hwnd_list
 
     def refresh_window_list(self):
-        """刷新窗口列表"""
-        # 保存之前选中的窗口句柄
-        previously_selected = set()
-        for hwnd, title, var in self.window_list:
-            if var.get():
-                previously_selected.add(hwnd)
+        """Start an asynchronous window-list refresh."""
+        if self._exiting:
+            return
+        if self._window_refresh_running or self._window_render_active:
+            self._window_refresh_pending = True
+            return
 
-        canvas = self.window_list_canvas
-        canvas.delete('window_row')
+        try:
+            hwnds = self.get_visible_windows()
+        except Exception:
+            logger.exception("枚举可见窗口失败")
+            self.status_var.set('刷新窗口列表失败')
+            return
+
+        selected = {
+            hwnd
+            for hwnd, _, var in self.window_list
+            if var.get()
+        }
+        palette = get_theme_palette(self.root)
+        foreground_rgb = hex_to_rgb(palette["text"])
+        theme_mode = self.theme_mode
+        self._window_refresh_running = True
+        self.status_var.set('正在刷新窗口列表...')
+        thread = threading.Thread(
+            target=self._collect_window_rows,
+            args=(
+                hwnds,
+                selected,
+                foreground_rgb,
+                theme_mode,
+            ),
+            name="window-catalog-refresh",
+            daemon=True,
+        )
+        thread.start()
+        self._window_refresh_poll_id = self.root.after(
+            50,
+            self.poll_window_refresh_events,
+        )
+
+    def _collect_window_rows(
+        self,
+        hwnds,
+        selected,
+        foreground_rgb,
+        theme_mode,
+    ):
+        rows = []
+        skipped_count = 0
+        for hwnd in hwnds:
+            try:
+                if not win32gui.IsWindow(hwnd):
+                    skipped_count += 1
+                    continue
+                title = win32gui.GetWindowText(hwnd)
+                rect = win32gui.GetWindowRect(hwnd)
+                width = rect[2] - rect[0]
+                height = rect[3] - rect[1]
+                if width <= 0 or height <= 0:
+                    skipped_count += 1
+                    continue
+                proc_info = self.get_window_process_info(hwnd)
+                exe_path = proc_info.get('exe_path') or ''
+                icon_image = self.get_window_icon_image(
+                    exe_path,
+                    foreground_rgb=foreground_rgb,
+                    theme_mode=theme_mode,
+                )
+                rows.append({
+                    'hwnd': hwnd,
+                    'title': title,
+                    'width': width,
+                    'height': height,
+                    'pid': proc_info['pid'],
+                    'cmdline': proc_info['cmdline'],
+                    'exe_path': exe_path,
+                    'icon_image': icon_image,
+                })
+            except Exception:
+                skipped_count += 1
+                logger.debug(
+                    "采集窗口信息失败: %s",
+                    hwnd,
+                    exc_info=True,
+                )
+        self.window_refresh_events.put((
+            rows,
+            skipped_count,
+            selected,
+            theme_mode,
+        ))
+
+    def poll_window_refresh_events(self):
+        if self._exiting:
+            return
+        try:
+            result = self.window_refresh_events.get_nowait()
+        except queue.Empty:
+            self._window_refresh_poll_id = self.root.after(
+                75,
+                self.poll_window_refresh_events,
+            )
+            return
+
+        self._window_refresh_poll_id = None
+        self._window_refresh_running = False
+        rows, skipped_count, selected, theme_mode = result
+        self._begin_window_render(rows, skipped_count, selected, theme_mode)
+
+    def _begin_window_render(self, rows, skipped_count, selected, theme_mode):
+        self._window_render_active = True
+        self.arrange_btn.configure(state=tk.DISABLED)
+        self._window_render_queue = rows
+        self._window_render_selected = selected
+        self._window_render_skipped = skipped_count
+        self._window_render_index = 0
+        self._window_render_theme_mode = theme_mode
+        self._window_list_content_height = max(
+            1,
+            WINDOW_LIST_TOP_PADDING * 2
+            + len(rows) * WINDOW_LIST_ROW_HEIGHT,
+        )
+
+        for row in self.window_rows.values():
+            checkbox_widget = row.get('checkbox_widget')
+            if checkbox_widget is not None:
+                try:
+                    checkbox_widget.destroy()
+                except tk.TclError:
+                    pass
+        self.window_list_canvas.delete('window_row')
         self.window_rows.clear()
         self.window_list_icons.clear()
         self.window_list.clear()
 
-        hwnds = self.get_visible_windows()
-        palette = get_theme_palette(self.root)
-        normal_font = tkfont.Font(
+        self._window_render_palette = get_theme_palette(self.root)
+        self._window_render_normal_font = tkfont.Font(
             root=self.root,
             family=FONT_FAMILY,
             size=10,
         )
-        accent_font = tkfont.Font(
+        self._window_render_accent_font = tkfont.Font(
             root=self.root,
             family=FONT_FAMILY,
             size=10,
             weight='bold',
         )
-        canvas_width = max(canvas.winfo_width(), 1)
+        self._window_render_canvas_width = max(
+            self.window_list_canvas.winfo_width(),
+            1,
+        )
+        self._render_next_window_batch()
 
-        for row_index, hwnd in enumerate(hwnds):
-            title = win32gui.GetWindowText(hwnd)
-            # 获取窗口尺寸
-            rect = win32gui.GetWindowRect(hwnd)
-            width = rect[2] - rect[0]
-            height = rect[3] - rect[1]
-
-            # 获取进程信息
-            proc_info = self.get_window_process_info(hwnd)
-            pid = proc_info['pid']
-            cmdline = proc_info['cmdline']
-            exe_path = proc_info.get('exe_path', '')
-            icon = proc_info.get('icon')
-
-            # 默认不选中，但如果是之前选中的则保持选中
-            was_selected = hwnd in previously_selected
-            var = tk.BooleanVar(value=was_selected)
-            self.window_list.append((hwnd, title, var))
-
-            row_tag = 'window_row_{0}'.format(hwnd)
-            tags = (row_tag, 'window_row')
-            y = (
-                WINDOW_LIST_TOP_PADDING
-                + row_index * WINDOW_LIST_ROW_HEIGHT
-                + WINDOW_LIST_ROW_HEIGHT / 2
+    def _render_next_window_batch(self):
+        if self._exiting:
+            return
+        total = len(self._window_render_queue)
+        start = self._window_render_index
+        end = min(start + WINDOW_RENDER_BATCH_SIZE, total)
+        for row_index in range(start, end):
+            self._render_window_row(
+                self._window_render_queue[row_index],
+                row_index,
             )
-            checkbox_left = 12
-            checkbox_top = y - 7
-            checkbox_right = checkbox_left + 14
-            checkbox_bottom = y + 7
-            checkbox_rect = canvas.create_rectangle(
-                checkbox_left,
-                checkbox_top,
-                checkbox_right,
-                checkbox_bottom,
-                fill='',
-                outline=palette['muted'],
-                width=1,
-                tags=tags,
-            )
-            checkmark = canvas.create_line(
-                checkbox_left + 3,
+        self._window_render_index = end
+        self.update_window_list_scrollregion()
+
+        if end < total:
+            self.root.after(1, self._render_next_window_batch)
+            return
+        self._finish_window_render()
+
+    def _render_window_row(self, data, row_index):
+        canvas = self.window_list_canvas
+        palette = self._window_render_palette
+        normal_font = self._window_render_normal_font
+        accent_font = self._window_render_accent_font
+        hwnd = data['hwnd']
+        var = tk.BooleanVar(
+            value=hwnd in self._window_render_selected,
+        )
+        self.window_list.append((hwnd, data['title'], var))
+
+        row_tag = 'window_row_{0}'.format(hwnd)
+        tags = (row_tag, 'window_row')
+        y = (
+            WINDOW_LIST_TOP_PADDING
+            + row_index * WINDOW_LIST_ROW_HEIGHT
+            + WINDOW_LIST_ROW_HEIGHT / 2
+        )
+        checkbox_left = 12
+        checkbox_widget = ttk.Checkbutton(
+            canvas,
+            variable=var,
+            style='Strong.TCheckbutton',
+            takefocus=False,
+        )
+        checkbox_widget.update_idletasks()
+        checkbox_window = canvas.create_window(
+            checkbox_left,
+            y,
+            anchor=tk.W,
+            window=checkbox_widget,
+        )
+        checkbox_width = max(checkbox_widget.winfo_reqwidth(), 14)
+
+        icon_x = checkbox_left + checkbox_width + 6
+        text_x = icon_x
+        exe_path = data['exe_path']
+        icon = self._get_tk_window_icon(
+            exe_path,
+            data['icon_image'],
+        )
+        if icon:
+            canvas.create_image(
+                icon_x,
                 y,
-                checkbox_left + 6,
-                y + 3,
-                checkbox_right - 2,
-                y - 4,
-                fill=palette['accent_text'],
-                width=2,
-                state=tk.HIDDEN,
+                anchor=tk.W,
+                image=icon,
                 tags=tags,
             )
+            self.window_list_icons[hwnd] = icon
+            text_x = icon_x + 26
 
-            # 显示图标（如果有）
-            text_x = 34
-            if icon:
-                canvas.create_image(
-                    32,
-                    y,
-                    anchor=tk.W,
-                    image=icon,
-                    tags=tags,
-                )
-                self.window_list_icons[hwnd] = icon
-                text_x = 58
-
-            # 添加进程名（蓝色）放在图标旁边
-            current_x = text_x
-            if exe_path:
-                import os
-                exe_name = os.path.basename(exe_path)
-                canvas.create_text(
-                    current_x,
-                    y,
-                    text=exe_name,
-                    font=accent_font,
-                    fill=palette['accent'],
-                    anchor=tk.W,
-                    tags=tags,
-                )
-                current_x += accent_font.measure(exe_name) + 6
-
-            # 构建基础信息文本
-            base_text = f"{title} ({width}x{height}) | [{hwnd}] | PID: {pid}"
-
-            # 基础信息标签
+        current_x = text_x
+        if exe_path:
+            exe_name = os.path.basename(exe_path)
             canvas.create_text(
                 current_x,
                 y,
-                text=base_text,
-                font=normal_font,
-                fill=palette['text'],
+                text=exe_name,
+                font=accent_font,
+                fill=palette['accent'],
                 anchor=tk.W,
                 tags=tags,
             )
-            current_x += normal_font.measure(base_text)
+            current_x += accent_font.measure(exe_name) + 6
 
-            # 添加命令行（简短版本）
-            if (
-                cmdline
-                and len(cmdline) <= 80
-                and current_x < canvas_width - 12
-            ):
-                canvas.create_text(
-                    current_x,
-                    y,
-                    text=f" | {cmdline}",
-                    font=normal_font,
-                    fill=palette['muted'],
-                    anchor=tk.W,
-                    tags=tags,
-                )
+        base_text = (
+            f"{data['title']} ({data['width']}x{data['height']}) "
+            f"| [{hwnd}] | PID: {data['pid']}"
+        )
+        canvas.create_text(
+            current_x,
+            y,
+            text=base_text,
+            font=normal_font,
+            fill=palette['text'],
+            anchor=tk.W,
+            tags=tags,
+        )
+        current_x += normal_font.measure(base_text)
 
-            self.window_rows[hwnd] = {
-                'var': var,
-                'checkbox': checkbox_rect,
-                'checkmark': checkmark,
-            }
-            canvas.tag_bind(
-                row_tag,
-                '<Button-1>',
-                lambda event, selected_hwnd=hwnd: (
-                    self.toggle_window_selection(selected_hwnd)
-                ),
+        cmdline = data['cmdline']
+        if (
+            cmdline
+            and len(cmdline) <= 80
+            and current_x < self._window_render_canvas_width - 12
+        ):
+            canvas.create_text(
+                current_x,
+                y,
+                text=f" | {cmdline}",
+                font=normal_font,
+                fill=palette['muted'],
+                anchor=tk.W,
+                tags=tags,
             )
-            self.update_window_checkbox(hwnd)
 
-        self._window_list_content_height = max(
-            1,
-            (
-                WINDOW_LIST_TOP_PADDING * 2
-                + len(hwnds) * WINDOW_LIST_ROW_HEIGHT
+        self.window_rows[hwnd] = {
+            'var': var,
+            'checkbox_window': checkbox_window,
+            'checkbox_widget': checkbox_widget,
+        }
+        canvas.tag_bind(
+            row_tag,
+            '<Button-1>',
+            lambda event, selected_hwnd=hwnd: (
+                self.toggle_window_selection(selected_hwnd)
             ),
         )
-        self.update_window_list_scrollregion()
 
-        self.status_var.set(f'找到 {len(hwnds)} 个可见窗口')
+    def _get_tk_window_icon(self, exe_path, icon_image):
+        if icon_image is None:
+            return None
+        cache_key = (exe_path, self._window_render_theme_mode)
+        cached = self._window_icon_photo_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        photo = ImageTk.PhotoImage(icon_image, master=self.root)
+        self._window_icon_photo_cache[cache_key] = photo
+        return photo
+
+    def _finish_window_render(self):
+        self._window_render_active = False
+        self.arrange_btn.configure(state=tk.NORMAL)
+        rendered_count = len(self._window_render_queue)
+        self._window_list_content_height = max(
+            1,
+            WINDOW_LIST_TOP_PADDING * 2
+            + rendered_count * WINDOW_LIST_ROW_HEIGHT,
+        )
+        self.update_window_list_scrollregion()
+        status = f'找到 {rendered_count} 个可见窗口'
+        if self._window_render_skipped:
+            status += (
+                f"，跳过 {self._window_render_skipped} 个已失效窗口"
+            )
+        self.status_var.set(status)
+
+        if self._window_refresh_pending:
+            self._window_refresh_pending = False
+            self.root.after_idle(self.refresh_window_list)
 
     def toggle_window_selection(self, hwnd):
         """Toggle one Canvas-rendered window row."""
@@ -1780,24 +1967,15 @@ class WindowArranger:
         if row is None:
             return
         row['var'].set(not row['var'].get())
-        self.update_window_checkbox(hwnd)
 
     def update_window_checkbox(self, hwnd):
-        """Refresh the Canvas checkbox for one window."""
+        """Keep the embedded ttk checkbox synchronized with its variable."""
         row = self.window_rows.get(hwnd)
         if row is None:
             return
-        palette = get_theme_palette(self.root)
         checked = bool(row['var'].get())
-        self.window_list_canvas.itemconfigure(
-            row['checkbox'],
-            fill=palette['accent'] if checked else '',
-            outline=palette['accent'] if checked else palette['muted'],
-        )
-        self.window_list_canvas.itemconfigure(
-            row['checkmark'],
-            state=tk.NORMAL if checked else tk.HIDDEN,
-        )
+        state = 'selected' if checked else '!selected'
+        row['checkbox_widget'].state([state])
 
     def update_all_window_checkboxes(self):
         for hwnd in self.window_rows:
@@ -1843,34 +2021,63 @@ class WindowArranger:
         # 执行窗口排列
         try:
             self.status_var.set(f'正在排列 {count} 个窗口...')
-            self.root.update()
 
             # 计算起始位置
             x = 0
             y = count * offset
+            moved_count = 0
+            skipped_count = 0
 
-            for idx, hwnd in enumerate(selected_hwnds):
-                # 获取窗口原始大小
-                rect = win32gui.GetWindowRect(hwnd)
-                width = rect[2] - rect[0]
-                height = rect[3] - rect[1]
+            for hwnd in selected_hwnds:
+                try:
+                    if not win32gui.IsWindow(hwnd):
+                        skipped_count += 1
+                        continue
+                    rect = win32gui.GetWindowRect(hwnd)
+                    width = rect[2] - rect[0]
+                    height = rect[3] - rect[1]
+                    if width <= 0 or height <= 0:
+                        skipped_count += 1
+                        continue
 
-                # 移动窗口
-                win32gui.MoveWindow(hwnd, x, y, width, height, True)
+                    win32gui.MoveWindow(hwnd, x, y, width, height, True)
+                    moved_count += 1
+                except Exception:
+                    skipped_count += 1
+                    logger.debug(
+                        "排列窗口失败: %s",
+                        hwnd,
+                        exc_info=True,
+                    )
+                    continue
 
-                # 更新下一个窗口位置
                 x += offset
                 y -= offset
 
-            self.status_var.set(f'成功排列 {count} 个窗口')
-            messagebox.showinfo('完成', f'已成功排列 {count} 个窗口！')
+            status = f'成功排列 {moved_count} 个窗口'
+            if skipped_count:
+                status += f'，跳过 {skipped_count} 个窗口'
+            self.status_var.set(status)
+            messagebox.showinfo('完成', status)
 
         except Exception as e:
+            logger.exception("排列窗口时发生错误")
             messagebox.showerror('错误', f'排列窗口时发生错误：\n{str(e)}')
             self.status_var.set('排列失败')
 
 
 def main():
+    log_path = configure_logging()
+    logger.info("Arrwin 启动，日志: %s", log_path)
+    if PYVDA_IMPORT_ERROR is not None:
+        logger.warning(
+            "pyvda 不可用，将使用物理显示器",
+            exc_info=(
+                type(PYVDA_IMPORT_ERROR),
+                PYVDA_IMPORT_ERROR,
+                PYVDA_IMPORT_ERROR.__traceback__,
+            ),
+        )
     enable_dpi_awareness()
     startup_mode = startup_requested()
     set_windows_app_id()
@@ -1879,7 +2086,7 @@ def main():
         try:
             startup_manager.sync_path()
         except Exception as exc:
-            print("更新自动启动路径失败: {0}".format(exc))
+            logger.exception("更新自动启动路径失败")
 
     instance_guard = SingleInstanceGuard()
     if not instance_guard.acquire():

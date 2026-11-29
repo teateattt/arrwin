@@ -187,7 +187,10 @@ class CursorRaiseMonitor:
         thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout)
+        if thread and thread.is_alive():
+            return False
         self._thread = None
+        return True
 
     def poll_once(self):
         ctrl_down = bool(self._key_state_provider())

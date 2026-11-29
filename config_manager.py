@@ -1,9 +1,12 @@
 """JSON-backed application settings with editable defaults."""
 
 import json
+import logging
 import os
 import sys
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
 
 
 DEFAULT_CONFIG = {
@@ -21,6 +24,20 @@ DEFAULT_CONFIG = {
     "experimental_client_mica": True,
 }
 
+MIN_WINDOW_OPACITY = 92
+MAX_WINDOW_OPACITY = 100
+MIN_WINDOW_WIDTH = 820
+MAX_WINDOW_WIDTH = 16384
+MIN_WINDOW_HEIGHT = 600
+MAX_WINDOW_HEIGHT = 16384
+MIN_WINDOW_OFFSET = 10
+MAX_WINDOW_OFFSET = 200
+
+
+def clamp_int(value, minimum, maximum):
+    """Clamp an integer-like value to an inclusive range."""
+    return max(minimum, min(maximum, int(value)))
+
 
 def default_config_path():
     if getattr(sys, "frozen", False):
@@ -34,6 +51,7 @@ class ConfigManager:
     """Read and persist all settings in one editable JSON file."""
 
     def __init__(self, config_path=None):
+        self.last_error = None
         self.config_path = (
             Path(config_path)
             if config_path is not None
@@ -58,6 +76,26 @@ class ConfigManager:
                     config[name] = int(value)
                 except (TypeError, ValueError):
                     config[name] = default_value
+        config["window_width"] = clamp_int(
+            config["window_width"],
+            MIN_WINDOW_WIDTH,
+            MAX_WINDOW_WIDTH,
+        )
+        config["window_height"] = clamp_int(
+            config["window_height"],
+            MIN_WINDOW_HEIGHT,
+            MAX_WINDOW_HEIGHT,
+        )
+        config["window_offset"] = clamp_int(
+            config["window_offset"],
+            MIN_WINDOW_OFFSET,
+            MAX_WINDOW_OFFSET,
+        )
+        config["window_opacity"] = clamp_int(
+            config["window_opacity"],
+            MIN_WINDOW_OPACITY,
+            MAX_WINDOW_OPACITY,
+        )
         return config
 
     def load_config(self):
@@ -74,7 +112,7 @@ class ConfigManager:
                 raise ValueError("配置根节点必须是 JSON 对象")
             return self._normalize_config(loaded)
         except Exception as exc:
-            print("读取配置文件失败，使用默认值: {0}".format(exc))
+            logger.exception("读取配置文件失败，使用默认值")
             return dict(DEFAULT_CONFIG)
 
     def save_config(self):
@@ -92,53 +130,89 @@ class ConfigManager:
                 )
                 handle.write("\n")
             os.replace(temporary_path, self.config_path)
+            self.last_error = None
+            return True
         except Exception as exc:
-            print("保存配置文件失败: {0}".format(exc))
+            self.last_error = str(exc)
+            logger.exception("保存配置文件失败")
+            return False
 
     def _get_bool(self, name):
         return bool(self.config.get(name, DEFAULT_CONFIG[name]))
 
     def _set_bool(self, name, enabled):
         self.config[name] = bool(enabled)
-        self.save_config()
+        return self.save_config()
 
     def get_window_width(self):
-        return int(self.config.get(
-            "window_width",
-            DEFAULT_CONFIG["window_width"],
-        ))
+        return clamp_int(
+            self.config.get(
+                "window_width",
+                DEFAULT_CONFIG["window_width"],
+            ),
+            MIN_WINDOW_WIDTH,
+            MAX_WINDOW_WIDTH,
+        )
 
     def get_window_height(self):
-        return int(self.config.get(
-            "window_height",
-            DEFAULT_CONFIG["window_height"],
-        ))
+        return clamp_int(
+            self.config.get(
+                "window_height",
+                DEFAULT_CONFIG["window_height"],
+            ),
+            MIN_WINDOW_HEIGHT,
+            MAX_WINDOW_HEIGHT,
+        )
 
     def set_window_size(self, width, height):
-        self.config["window_width"] = int(width)
-        self.config["window_height"] = int(height)
-        self.save_config()
+        self.config["window_width"] = clamp_int(
+            width,
+            MIN_WINDOW_WIDTH,
+            MAX_WINDOW_WIDTH,
+        )
+        self.config["window_height"] = clamp_int(
+            height,
+            MIN_WINDOW_HEIGHT,
+            MAX_WINDOW_HEIGHT,
+        )
+        return self.save_config()
 
     def get_window_offset(self):
-        return int(self.config.get(
-            "window_offset",
-            DEFAULT_CONFIG["window_offset"],
-        ))
+        return clamp_int(
+            self.config.get(
+                "window_offset",
+                DEFAULT_CONFIG["window_offset"],
+            ),
+            MIN_WINDOW_OFFSET,
+            MAX_WINDOW_OFFSET,
+        )
 
     def set_window_offset(self, offset):
-        self.config["window_offset"] = int(offset)
-        self.save_config()
+        self.config["window_offset"] = clamp_int(
+            offset,
+            MIN_WINDOW_OFFSET,
+            MAX_WINDOW_OFFSET,
+        )
+        return self.save_config()
 
     def get_window_opacity(self):
         opacity = int(self.config.get(
             "window_opacity",
             DEFAULT_CONFIG["window_opacity"],
         ))
-        return max(85, min(100, opacity))
+        return clamp_int(
+            opacity,
+            MIN_WINDOW_OPACITY,
+            MAX_WINDOW_OPACITY,
+        )
 
     def set_window_opacity(self, opacity):
-        self.config["window_opacity"] = max(85, min(100, int(opacity)))
-        self.save_config()
+        self.config["window_opacity"] = clamp_int(
+            opacity,
+            MIN_WINDOW_OPACITY,
+            MAX_WINDOW_OPACITY,
+        )
+        return self.save_config()
 
     def get_auto_raise_enabled(self):
         return self._get_bool("auto_raise_enabled")

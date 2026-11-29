@@ -591,6 +591,24 @@ def _activate_window(hwnd):
             )
 
 
+def _clear_topmost(hwnd, flags):
+    """Try to clear a temporary topmost transition twice."""
+    for _ in range(2):
+        _user32.SetWindowPos(
+            hwnd,
+            win32con.HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            flags,
+        )
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if not ex_style & win32con.WS_EX_TOPMOST:
+            return True
+    return False
+
+
 def raise_regular_window(hwnd, nudge_overlap=False, activate=False):
     """Raise a regular window, optionally activating it."""
     left, top, right, bottom = win32gui.GetWindowRect(hwnd)
@@ -655,32 +673,25 @@ def raise_regular_window(hwnd, nudge_overlap=False, activate=False):
     if not topmost_raised:
         return False
 
-    topmost_cleared = bool(
-        _user32.SetWindowPos(
-            hwnd,
-            win32con.HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            fixed_flags,
-        )
-    )
-    if not topmost_cleared:
-        _user32.SetWindowPos(
-            hwnd,
-            win32con.HWND_NOTOPMOST,
-            0,
-            0,
-            0,
-            0,
-            fixed_flags,
-        )
-        return False
+    topmost_cleared = False
+    try:
+        topmost_cleared = _clear_topmost(hwnd, fixed_flags)
+    finally:
+        if not topmost_cleared:
+            # Make one final attempt before surfacing the failure.
+            _user32.SetWindowPos(
+                hwnd,
+                win32con.HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                fixed_flags,
+            )
 
     ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
     if ex_style & win32con.WS_EX_TOPMOST:
-        return False
+        raise RuntimeError("临时置顶窗口后无法恢复普通窗口层级")
 
     raised = not _has_regular_window_above(
         hwnd,
@@ -762,7 +773,10 @@ class WindowOcclusionMonitor:
         thread = self._thread
         if thread and thread.is_alive():
             thread.join(timeout)
+        if thread and thread.is_alive():
+            return False
         self._thread = None
+        return True
 
     def scan_once(self, now=None):
         now = self._clock() if now is None else now

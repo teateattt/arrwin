@@ -1,9 +1,12 @@
 import ctypes
+import logging
 import sys
 from pathlib import Path
 
 import win32api
 import win32event
+
+logger = logging.getLogger(__name__)
 
 
 APP_TITLE = "Windows 窗口排列工具"
@@ -40,7 +43,7 @@ def show_single_instance_message():
             0x00000040,
         )
     except (AttributeError, OSError):
-        print(message)
+        logger.warning(message)
 
 
 class SingleInstanceGuard:
@@ -124,7 +127,7 @@ class TrayController:
                     icon.stop()
                 except Exception:
                     pass
-            print("启动系统托盘失败: {0}".format(exc))
+            logger.exception("启动系统托盘失败")
             return False
 
         self._icon = icon
@@ -138,7 +141,7 @@ class TrayController:
             self._icon.notify(message, title or self.title)
             return True
         except Exception as exc:
-            print("显示托盘提示失败: {0}".format(exc))
+            logger.exception("显示托盘提示失败")
             return False
 
     def stop(self):
@@ -150,16 +153,16 @@ class TrayController:
         try:
             icon.stop()
         except Exception as exc:
-            print("停止系统托盘失败: {0}".format(exc))
+            logger.exception("停止系统托盘失败")
 
     def _handle_show(self, icon=None, item=None):
         try:
             self.on_show()
         except Exception as exc:
-            print("处理托盘打开请求失败: {0}".format(exc))
+            logger.exception("处理托盘打开请求失败")
 
     def _handle_exit(self, icon=None, item=None):
         try:
             self.on_exit()
         except Exception as exc:
-            print("处理托盘退出请求失败: {0}".format(exc))
+            logger.exception("处理托盘退出请求失败")

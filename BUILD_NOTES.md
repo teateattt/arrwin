@@ -9,13 +9,13 @@
 ### 1. 安装依赖
 
 ```bash
-pip install -r requirements.txt pyinstaller
+pip install -r requirements.txt pyinstaller==6.17.0
 ```
 
 ### 2. 使用命令行打包
 
 ```bash
-pyinstaller --onefile --windowed --name arrange_windows_gui --icon assets\arrwin.ico --add-data "assets;assets" --clean --hidden-import=pyvda --hidden-import=comtypes --hidden-import=pythoncom --hidden-import=pystray --collect-all pyvda --collect-all comtypes --collect-all pystray --collect-all sv_ttk arrange_windows_gui.py
+pyinstaller --onefile --windowed --name arrange_windows_gui --icon assets\arrwin.ico --add-data "assets\arrwin-icon.png;assets" --add-data "assets\arrwin.ico;assets" --clean --hidden-import=pyvda --hidden-import=comtypes --hidden-import=pythoncom --hidden-import=pystray --collect-all pyvda --collect-all pystray --collect-all sv_ttk arrange_windows_gui.py
 ```
 
 ### 3. 或使用 spec 文件打包

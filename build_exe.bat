@@ -5,10 +5,10 @@ echo ========================================
 echo.
 
 echo [1/5] Checking PyInstaller...
-python -c "import PyInstaller" 2>nul
+python -c "import PyInstaller; raise SystemExit(PyInstaller.__version__ != '6.17.0')" 2>nul
 if errorlevel 1 (
-    echo Installing PyInstaller...
-    pip install pyinstaller
+    echo Installing PyInstaller 6.17.0...
+    pip install pyinstaller==6.17.0
     if errorlevel 1 (
         echo Failed to install PyInstaller!
         pause
@@ -51,7 +51,8 @@ pyinstaller --onefile ^
     --name arrange_windows_gui ^
     --icon "assets\arrwin.ico" ^
     --clean ^
-    --add-data "assets;assets" ^
+    --add-data "assets\arrwin-icon.png;assets" ^
+    --add-data "assets\arrwin.ico;assets" ^
     --hidden-import=pyvda ^
     --hidden-import=comtypes ^
     --hidden-import=pythoncom ^
@@ -65,7 +66,6 @@ pyinstaller --onefile ^
     --hidden-import=PIL.ImageTk ^
     --hidden-import=pystray ^
     --collect-all pyvda ^
-    --collect-all comtypes ^
     --collect-all pystray ^
     --collect-all sv_ttk ^
     arrange_windows_gui.py

@@ -9,7 +9,7 @@
 - 🖼️ 显示每个窗口的程序图标
 - ✅ 支持勾选/取消勾选要排列的窗口
 - 🎛️ 可自定义窗口偏移量（10-200 像素）
-- 🌫️ 可实时调节窗口透明度（85%-100%）
+- 🌫️ 可实时调节窗口透明度（92%-100%）
 - 🔄 支持刷新窗口列表
 - 📐 阶梯式智能排列
 - 👁️ 自动显示被其他窗口完全遮挡的普通窗口
@@ -17,9 +17,10 @@
 - 🖱️ 按住 Ctrl 后移动鼠标，可将鼠标下的普通窗口提升到最前
 - 💾 自动保存窗口大小和设置到可编辑的 `config.json`
 - 🎨 基于 Sun Valley 主题的 Windows 11 风格界面，支持系统明暗模式
-- 🪟 Windows 11 Mica 框架，可选实验性客户区半透明和主题渐变蒙版
+- 🪟 Windows 11 Mica 框架，可选实验性客户区 Mica 和实时窗口半透明
 - 📥 最小化或关闭时隐藏到系统托盘，后台监控继续运行
 - 🚀 可选择登录 Windows 时自动启动，并静默驻留系统托盘
+- 📝 在 EXE 同目录写入 `arrwin.log`，记录异常和原生崩溃信息
 
 ## 截图
 
@@ -54,15 +55,14 @@ python arrange_windows_gui.py
 使用提供的批处理文件：
 
 ```bash
+pip install -r requirements.txt pyinstaller==6.17.0
 build_exe.bat
 ```
 
-或手动打包：
+或参考 `BUILD_NOTES.md` 中的手动打包命令。
 
 ```bash
-pip install pyinstaller
-pyinstaller --onefile --windowed --name="窗口排列工具" arrange_windows_gui.py
-copy config.json dist\config.json
+pip install -r requirements.txt pyinstaller==6.17.0
 ```
 
 生成的 exe 和可编辑配置文件在 `dist` 目录中。
@@ -183,6 +183,10 @@ copy config.json dist\config.json
 - 某些系统保护窗口可能无法移动
 
 ## 故障排除
+
+程序运行日志位于 EXE 同目录的 `arrwin.log`。日志达到 2 MB 后会轮转，
+最多保留三个备份文件。排查启动、Mica、托盘、窗口监控或原生崩溃问题时，
+可优先查看该文件。
 
 如果无法移动某些窗口：
 1. 以管理员身份运行程序

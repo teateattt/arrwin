@@ -1,10 +1,16 @@
 """Sun Valley theme integration and native Windows chrome helpers."""
 
 import ctypes
+import logging
 import sys
 import tkinter as tk
 from tkinter import font as tkfont
 from tkinter import ttk
+
+import win32con
+import win32gui
+
+logger = logging.getLogger(__name__)
 
 try:
     import darkdetect
@@ -28,7 +34,9 @@ DWMWA_BORDER_COLOR = 34
 DWMWA_CAPTION_COLOR = 35
 DWMWA_COLOR_DEFAULT = 0xFFFFFFFF
 DWMWA_COLOR_NONE = 0xFFFFFFFE
-EXPERIMENTAL_CLIENT_MICA_ALPHA = 1.0
+CLIENT_TRANSPARENT_KEY = "#00ff00"
+LWA_COLORKEY = 0x00000001
+LWA_ALPHA = 0x00000002
 
 PALETTES = {
     "light": {
@@ -111,6 +119,36 @@ def get_theme_palette(root):
     return PALETTES.get(mode, PALETTES["light"])
 
 
+def is_client_mica_active(root):
+    """Return whether the client area should use the Windows 11 Mica base."""
+    if not getattr(root, "_arrwin_client_mica_enabled", False):
+        return False
+    if sys.platform != "win32":
+        return False
+    try:
+        return sys.getwindowsversion().build >= 22000
+    except AttributeError:
+        return False
+
+
+def is_client_mica_applied(root):
+    """Return whether the client-area Mica style was applied successfully."""
+    return bool(getattr(root, "_arrwin_client_mica_applied", False))
+
+
+def set_client_mica_applied(root, applied):
+    """Record whether the native client-area Mica style is active."""
+    root._arrwin_client_mica_applied = bool(applied)
+
+
+def clear_client_transparent_color(root):
+    """Remove any color key left by a previous Mica style application."""
+    try:
+        root.wm_attributes("-transparentcolor", "")
+    except tk.TclError:
+        pass
+
+
 def get_switch_checkbutton_style(root):
     """Use the themed switch when available and a regular checkbox otherwise."""
     style = ttk.Style(root)
@@ -136,10 +174,52 @@ def hex_to_rgb(color):
     )
 
 
+def opacity_to_alpha_byte(opacity):
+    """Convert a visible opacity percentage into a nonzero alpha byte."""
+    normalized = max(0.0, min(100.0, float(opacity)))
+    return max(1, min(255, int(round(255.0 * normalized / 100.0))))
+
+
+def apply_window_opacity(root, opacity, transparent_color=None):
+    """Apply whole-window opacity without losing an existing color key."""
+    if sys.platform != "win32":
+        return False
+
+    try:
+        hwnd = get_tk_window_handle(root)
+        ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
+        if not ex_style & win32con.WS_EX_LAYERED:
+            win32gui.SetWindowLong(
+                hwnd,
+                win32con.GWL_EXSTYLE,
+                ex_style | win32con.WS_EX_LAYERED,
+            )
+
+        flags = LWA_ALPHA
+        color_key = 0
+        if transparent_color:
+            red, green, blue = hex_to_rgb(transparent_color)
+            color_key = red | (green << 8) | (blue << 16)
+            flags |= LWA_COLORKEY
+
+        win32gui.SetLayeredWindowAttributes(
+            hwnd,
+            color_key,
+            opacity_to_alpha_byte(opacity),
+            flags,
+        )
+        return True
+    except Exception as exc:
+        logger.exception("应用窗口透明度失败")
+        return False
+
+
 def apply_app_theme(root, preference="system"):
     """Apply Sun Valley and the application's semantic ttk styles."""
     mode = resolve_theme_mode(preference)
     palette = PALETTES[mode]
+    client_mica = is_client_mica_applied(root)
+    surface_background = palette["window_bg"]
 
     if sv_ttk is not None:
         sv_ttk.set_theme(mode, root=root)
@@ -152,23 +232,48 @@ def apply_app_theme(root, preference="system"):
         font=(FONT_FAMILY, 10, "bold"),
     )
     style.configure(
+        "TFrame",
+        background=surface_background,
+    )
+    style.configure(
+        "TLabel",
+        background=surface_background,
+        foreground=palette["text"],
+    )
+    style.configure(
         "Accent.TLabel",
+        background=surface_background,
         foreground=palette["accent"],
     )
     style.configure(
         "Muted.TLabel",
+        background=surface_background,
         foreground=palette["muted"],
     )
     style.configure(
         "Status.TLabel",
-        background=palette["window_bg"],
+        background=(
+            CLIENT_TRANSPARENT_KEY
+            if client_mica
+            else surface_background
+        ),
         foreground=palette["text"],
         font=(FONT_FAMILY, 10, "bold"),
         padding=(8, 6),
     )
     style.configure(
         "Panel.TFrame",
-        background=palette["window_bg"],
+        background=surface_background,
+        borderwidth=0,
+        relief="flat",
+    )
+    style.configure(
+        "Mica.TFrame",
+        background=(
+            CLIENT_TRANSPARENT_KEY
+            if client_mica
+            else palette["window_bg"]
+        ),
         borderwidth=0,
         relief="flat",
     )
@@ -207,6 +312,7 @@ def apply_app_theme(root, preference="system"):
     )
     style.configure(
         "Strong.TLabel",
+        background=surface_background,
         font=(FONT_FAMILY, 10, "bold"),
         foreground=palette["text"],
     )
@@ -214,7 +320,7 @@ def apply_app_theme(root, preference="system"):
         "Strong.TCheckbutton",
         font=(FONT_FAMILY, 10, "bold"),
         foreground=palette["text"],
-        background=palette["window_bg"],
+        background=surface_background,
         padding=(0, 2),
     )
     style.map(
@@ -230,7 +336,7 @@ def apply_app_theme(root, preference="system"):
         "Strong.Switch.TCheckbutton",
         font=(FONT_FAMILY, 10, "bold"),
         foreground=palette["text"],
-        background=palette["window_bg"],
+        background=surface_background,
         padding=(0, 2),
     )
     style.map(
@@ -295,7 +401,7 @@ def apply_app_theme(root, preference="system"):
             background=palette["accent"],
         )
 
-    root.configure(bg=palette["window_bg"])
+    root.configure(bg=surface_background)
     root._arrwin_theme_mode = mode
     root._arrwin_theme_palette = palette
     return mode
@@ -388,8 +494,8 @@ class SystemThemeFollower:
         if self.on_change is not None:
             try:
                 self.on_change(mode)
-            except Exception as exc:
-                print("切换系统主题失败: {0}".format(exc))
+            except Exception:
+                logger.exception("切换系统主题失败")
         return mode
 
     def _schedule(self):
@@ -491,19 +597,43 @@ def set_dwm_attribute(hwnd, attribute, value):
     return result == 0
 
 
+class _DwmMargins(ctypes.Structure):
+    _fields_ = [
+        ("cxLeftWidth", ctypes.c_int),
+        ("cxRightWidth", ctypes.c_int),
+        ("cyTopHeight", ctypes.c_int),
+        ("cyBottomHeight", ctypes.c_int),
+    ]
+
+
+def set_client_frame_extension(hwnd, enabled):
+    """Extend or restore the DWM frame across a Tk client area."""
+    edge = -1 if enabled else 0
+    margins = _DwmMargins(edge, edge, edge, edge)
+    result = ctypes.windll.dwmapi.DwmExtendFrameIntoClientArea(
+        hwnd,
+        ctypes.byref(margins),
+    )
+    return result == 0
+
+
 def apply_native_window_style(root):
-    """Apply Mica frame styling and native dark mode through DWM."""
-    if sys.platform != "win32" or pywinstyles is None:
+    """Apply Mica, client frame extension, and native dark mode."""
+    if sys.platform != "win32":
+        set_client_mica_applied(root, False)
+        return False
+    if pywinstyles is None:
+        set_client_mica_applied(root, False)
+        clear_client_transparent_color(root)
         return False
 
+    set_client_mica_applied(root, False)
     try:
         version = sys.getwindowsversion()
         mode = getattr(root, "_arrwin_theme_mode", "light")
         palette = get_theme_palette(root)
         hwnd = get_tk_window_handle(root)
-        client_mica_enabled = bool(
-            getattr(root, "_arrwin_client_mica_enabled", False)
-        )
+        client_mica_enabled = is_client_mica_active(root)
 
         if version.build >= 22000:
             mica_applied = False
@@ -513,7 +643,6 @@ def apply_native_window_style(root):
             if not mica_applied:
                 pywinstyles.apply_style(root, "mica")
 
-            # Keep the client area opaque while the frame uses Mica.
             set_dwm_attribute(
                 hwnd,
                 20,
@@ -537,34 +666,24 @@ def apply_native_window_style(root):
                 root,
                 palette["titlebar_text"],
             )
-            root.wm_attributes(
-                "-alpha",
-                (
-                    max(
-                        0.5,
-                        min(
-                            1.0,
-                            float(
-                                getattr(
-                                    root,
-                                    "_arrwin_client_mica_alpha",
-                                    EXPERIMENTAL_CLIENT_MICA_ALPHA,
-                                )
-                            ),
-                        ),
-                    )
-                    if client_mica_enabled
-                    else 1.0
-                ),
-            )
+            if client_mica_enabled:
+                root.wm_attributes(
+                    "-transparentcolor",
+                    CLIENT_TRANSPARENT_KEY,
+                )
+                set_client_mica_applied(root, True)
+            else:
+                clear_client_transparent_color(root)
+            set_client_frame_extension(hwnd, False)
         else:
+            clear_client_transparent_color(root)
             pywinstyles.apply_style(
                 root,
                 "dark" if mode == "dark" else "normal",
             )
-            root.wm_attributes("-alpha", 0.99)
-            root.wm_attributes("-alpha", 1.0)
         return True
     except Exception as exc:
-        print("应用 Windows 标题栏主题失败: {0}".format(exc))
+        set_client_mica_applied(root, False)
+        clear_client_transparent_color(root)
+        logger.exception("应用 Windows 标题栏主题失败")
         return False
