@@ -169,6 +169,8 @@ pip install -r requirements.txt pyinstaller==6.17.0
 - Pillow - 图像处理（图标显示）
 - pystray - Windows 系统托盘集成
 
+自动化测试与手工回归清单见 `TEST_PLAN.md`。
+
 ## 系统要求
 
 - Windows 11/10
